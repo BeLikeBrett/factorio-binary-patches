@@ -42,8 +42,8 @@ Each script makes a `.bak` next to the binary the first time it runs.
 ## Usage — Linux
 
 ```bash
-git clone https://github.com/<you>/factorio-binary-patches.git
-cd factorio-binary-patches
+git clone https://github.com/BeLikeBrett/factorio-achievement-unlocker.git
+cd factorio-achievement-unlocker
 ./linux/achievement_unlocker.py            # patch (with backup)
 ./linux/achievement_unlocker.py --status   # check current state
 ./linux/achievement_unlocker.py --dry-run  # preview without writing

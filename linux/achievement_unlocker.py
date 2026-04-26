@@ -2,23 +2,35 @@
 """
 Factorio Achievement Unlocker (Linux ELF)
 
-Patches the Factorio binary so achievements remain enabled regardless of
-cheat mode, console commands, or map editor usage.
+Re-enables Steam achievements regardless of:
+  - cheat mode toggled
+  - /c console commands run
+  - map editor opened
+  - low playtime ratio on the save (<50% of total runtime played)
 
-Two patch points:
+Also hides the now-meaningless "play more than 50%" banner in the
+achievements UI.
 
-  1. AchievementStats::allowed() — make it unconditionally return true.
-     This is the gate consulted by every achievement-event handler
-     (~40 call sites) and by AchievementPrototype::failed() which drives
-     the per-achievement UI status. With this patch, every event that
-     could grant or fail an achievement passes the gate, and the UI
-     stops reporting cheat/editor as a fail reason.
+Five patches, three groups:
 
-  2. CommandProcessor::{editor,cheat,doExecuteCommand} setter sites —
-     flip the constant `mov BYTE PTR [Map+0x22f|0x230], 0x01` to `..., 0x00`
-     so the in-memory Map flags are never set during a session. Belt and
-     suspenders: even read paths we may not have traced still see a clean
-     Map, and games saved during the session don't carry the dirty bit.
+  1. AchievementStats::allowed() -> always returns true.
+     Single gate consulted by ~40 grant paths (Shooter::shootInternal,
+     EntityWithHealth::trackKillStats, ScenarioExecutionContext::setPlayerWon,
+     all AchievementStats::on* events, Achievement::onGainedLocal/Global)
+     and by AchievementPrototype::failed() which drives the per-card UI
+     status. With this patch, every grant path passes — including the
+     low-playtime check — and the UI stops greying out cards.
+
+  2. CommandProcessor::{editor, cheat, doExecuteCommand} setter sites.
+     Flip `mov BYTE PTR [Map+0x22f|0x230], 0x01` to `..., 0x00` so the
+     in-memory Map flags are never set during a session. Belt-and-
+     suspenders: any read path we may not have traced sees a clean Map,
+     and saves written during the session don't carry the dirty bit.
+
+  3. AchievementGui::refresh() — `jae` -> `nop; nop` over the branch
+     that displays the "play more than 50% of total runtime" warning
+     widget. Cosmetic; (1) already bypasses the gameplay gate, this
+     just removes the now-meaningless nag.
 
 Symbol-located, so it survives Factorio updates as long as Wube doesn't
 strip the binary (they haven't, in years).
@@ -26,10 +38,10 @@ strip the binary (they haven't, in years).
 Usage
 -----
     ./achievement_unlocker.py            # patch (with backup)
-    ./achievement_unlocker.py --dry-run  # show what would happen
-    ./achievement_unlocker.py --restore  # restore from backup
-    ./achievement_unlocker.py --status   # check current state
-    ./achievement_unlocker.py --binary /path/to/factorio  # custom path
+    ./achievement_unlocker.py --dry-run
+    ./achievement_unlocker.py --restore
+    ./achievement_unlocker.py --status
+    ./achievement_unlocker.py --binary /path/to/factorio
 """
 
 import argparse
@@ -38,7 +50,6 @@ import shutil
 import sys
 from pathlib import Path
 
-# Allow running as a script from anywhere.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _elf import Elf64
 
@@ -90,6 +101,16 @@ SETTER_PATCHES = [
     ),
 ]
 
+# --- Patch 5: AchievementGui::refresh — hide the '50% playtime' banner ------
+SYMBOL_REFRESH = "_ZN14AchievementGui7refreshEv"
+# 48 3b 88 e0 02 00 00  =  cmp rcx, QWORD PTR [rax+0x2e0]
+# 73 0f                 =  jae +0x0f  (taken when player_ticks < total/2)
+SIG_REFRESH_BEFORE = bytes.fromhex("483B88E0020000" "730F")
+SIG_REFRESH_AFTER  = bytes.fromhex("483B88E0020000" "9090")
+# Defensive: an earlier version of the standalone playtime script wrote
+# `eb 0f` (jmp), which always shows the banner. Detect and re-fix it.
+SIG_REFRESH_BUGGY  = bytes.fromhex("483B88E0020000" "EB0F")
+
 
 def find_allowed_offset(elf: Elf64):
     sym = elf.find_symbol(SYMBOL_ALLOWED)
@@ -100,6 +121,17 @@ def find_allowed_offset(elf: Elf64):
     if file_off is None:
         raise RuntimeError(f"Could not map VA 0x{va:x} to file offset.")
     return file_off, va, size
+
+
+def find_refresh_site(elf: Elf64):
+    """Returns (file_offset, state). state ∈ {UNPATCHED, PATCHED, BUGGY, UNKNOWN}."""
+    for sig, label in [(SIG_REFRESH_BEFORE, "UNPATCHED"),
+                       (SIG_REFRESH_AFTER, "PATCHED"),
+                       (SIG_REFRESH_BUGGY, "BUGGY")]:
+        site = elf.find_signature_in_symbol(SYMBOL_REFRESH, sig)
+        if site is not None:
+            return site, label
+    return None, "UNKNOWN"
 
 
 def read_n(binary: Path, offset: int, n: int) -> bytes:
@@ -143,6 +175,21 @@ def status(binary: Path):
             print(f"    Bytes:    {read_n(binary, site, len(sig)).hex(' ')}")
         print(f"    State:    {state}")
 
+    print(f"\n[5] AchievementGui::refresh — '50% playtime' banner (cosmetic)")
+    site, state = find_refresh_site(elf)
+    if site is None:
+        print(f"    State:    UNKNOWN  (signature not found)")
+    else:
+        cur = read_n(binary, site, len(SIG_REFRESH_BEFORE))
+        descs = {
+            "UNPATCHED": "banner shown when player_ticks < total/2",
+            "PATCHED":   "banner hidden (NOPed jump)",
+            "BUGGY":     "BAD: old script wrote jmp; banner is always shown. Re-run to fix.",
+        }
+        print(f"    File off: 0x{site:x}")
+        print(f"    Bytes:    {cur.hex(' ')}")
+        print(f"    State:    {state}  ({descs.get(state, '')})")
+
 
 def collect_actions(elf: Elf64, binary: Path):
     actions = []
@@ -170,6 +217,18 @@ def collect_actions(elf: Elf64, binary: Path):
                 f"[setter] Signature not found in {sym_name} — "
                 f"Factorio may have refactored it.")
         actions.append((site, sig, repl, label))
+
+    site, state = find_refresh_site(elf)
+    if site is None:
+        raise RuntimeError(
+            f"[5] Signature not found in {SYMBOL_REFRESH} — "
+            f"Factorio may have refactored AchievementGui::refresh.")
+    if state == "PATCHED":
+        print("[5] AchievementGui::refresh banner already patched.")
+    else:
+        cur = read_n(binary, site, len(SIG_REFRESH_BEFORE))
+        actions.append((site, cur, SIG_REFRESH_AFTER,
+                        "AchievementGui::refresh banner -> hidden"))
 
     return actions
 

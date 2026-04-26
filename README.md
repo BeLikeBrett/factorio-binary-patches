@@ -1,83 +1,132 @@
-# Factorio Binary Patches (Linux)
+# Factorio Binary Patches
 
-Two small Python scripts that patch the native Linux Factorio binary so
-Steam achievements work the way most single-player runs would expect.
-No mods, no DLLs, no online services. Pure ELF byte patches, with backup
-and restore.
+A small Python patcher that re-enables Steam achievements on the
+single-player Factorio binary regardless of cheat mode, `/c` console
+commands, map-editor usage, or low playtime ratio. No mods, no DLLs,
+no online services — pure byte patches against the native binary,
+with backup and restore.
 
-## What's in here
+| Platform | Status | Script |
+| --- | --- | --- |
+| Linux (ELF) | Tested on Factorio 2.0.76 / Space Age | [`linux/achievement_unlocker.py`](linux/achievement_unlocker.py) |
+| Windows (PE) | **UNTESTED — best-effort scaffold** | [`windows/achievement_unlocker.py`](windows/achievement_unlocker.py) |
 
-| Script | What it does |
-| --- | --- |
-| `achievement_unlocker.py` | Re-enables achievements on saves that touched the map editor, used cheat mode, or ran a `/c` console command. |
-| `playtime_unlocker.py` | Hides the "you need to play more than 50% of the game's total runtime" banner in the achievements panel. |
+## What it does
 
-Both are safe to apply together. Each makes a `.bak` next to the binary and supports `--restore`, `--status`, and `--dry-run`.
+A single script per platform applies five patches:
 
-## How they work (brief)
+1. **`AchievementStats::allowed()` → always returns `true`.** This is
+   the single gate consulted by ~40 grant paths
+   (`Shooter::shootInternal`, `EntityWithHealth::trackKillStats`,
+   `ScenarioExecutionContext::setPlayerWon`, every `AchievementStats::on*`
+   event, `Achievement::onGainedLocal/Global`) and by
+   `AchievementPrototype::failed()` which drives the per-card UI
+   status. With this patch every grant path passes — including the
+   <50% playtime check — and the panel stops greying out cards as
+   "cheat used / editor used".
 
-Static analysis of the unstripped Linux binary (`bin/x64/factorio`) — Wube ships it with full C++ symbols, which makes targeting specific functions trivial.
+2. **`CommandProcessor::{editor, cheat, doExecuteCommand}` setter sites.**
+   Flip `mov BYTE PTR [Map+0x22f|0x230], 0x01` to `..., 0x00` so the
+   in-memory Map dirty flags are never set during a session. Belt-and-
+   suspenders: any read path we may not have traced sees a clean Map,
+   and saves written during the session don't carry the dirty bit.
 
-### `achievement_unlocker.py`
+3. **`AchievementGui::refresh()` banner.** Flip `jae` → `nop; nop`
+   over the branch that displays the cosmetic "play more than 50% of
+   total runtime" warning widget. The gameplay gate itself is already
+   bypassed by (1); this just removes the now-meaningless nag.
 
-1. **`AchievementStats::allowed(...)`** is the single gate that ~40 different code paths consult before granting an achievement (`Achievement::onGainedLocal`, `onGainedGlobal`, every `AchievementStats::on*` event, `Shooter::shootInternal`, `EntityWithHealth::trackKillStats`, `ScenarioExecutionContext::setPlayerWon`, etc.). The first three bytes are overwritten with `mov al, 1; ret` (`B0 01 C3`) so the function unconditionally returns `true`.
-2. The same patch also fixes the per-card UI display: `AchievementPrototype::failed()` calls `allowed()` first and only enters the cheat-disable failure path if it returns false. With our patch, the panel renders normal progress instead of "editor used / cheat mode" gray-outs.
-3. **Three setter sites** in `CommandProcessor::editor`, `::cheat`, and `::doExecuteCommand` write `[Map+0x22f]=1` or `[Map+0x230]=1` when you toggle cheat mode, open the editor, or run a console command. The constant `0x01` byte is flipped to `0x00`. Belt and suspenders: even read paths we may not have traced see a clean `Map`, and games saved during the session don't carry the dirty bit.
+Each script makes a `.bak` next to the binary the first time it runs.
+`--restore` puts the original back.
 
-### `playtime_unlocker.py`
-
-`AchievementGui::refresh()` shows the "play more than 50% of total runtime" banner when `player_ticks < total_ticks / 2`. The script flips that conditional jump (`jae` → `jmp`) so the warning widget is always hidden.
-
-The actual gameplay gate for low playtime is upstream of this — and is already bypassed by `achievement_unlocker.py`'s `allowed → true` patch. This script just removes the cosmetic nag.
-
-## Usage
+## Usage — Linux
 
 ```bash
 git clone https://github.com/<you>/factorio-binary-patches.git
 cd factorio-binary-patches
-
-# 1) Make sure Factorio isn't running
-# 2) (Optional) edit FACTORIO_BINARY in each script if your install path differs
-
-./achievement_unlocker.py
-./playtime_unlocker.py
+./linux/achievement_unlocker.py            # patch (with backup)
+./linux/achievement_unlocker.py --status   # check current state
+./linux/achievement_unlocker.py --dry-run  # preview without writing
+./linux/achievement_unlocker.py --restore  # restore from .bak
+./linux/achievement_unlocker.py --binary /path/to/factorio
 ```
 
-Useful flags (both scripts):
+Default install path is the Steam-on-Linux one
+(`~/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio`).
+Common alternatives (Flatpak, custom Steam library, system package,
+standalone tarball) are listed at the top of the script.
 
+The Linux build is unstripped — Wube ships full C++ symbols in
+`.symtab`, so each patch site is located by mangled function name.
+That means the script keeps working across Factorio updates as long
+as Wube doesn't rename the targeted functions or change the relevant
+struct layout.
+
+## Usage — Windows (UNTESTED)
+
+> The Windows version is a best-effort port. The Linux build is
+> straightforward because Wube ships it unstripped. The Windows build
+> ships no PDB and has its COFF symbol table stripped, so every patch
+> site has to be located by byte signature. The signatures here were
+> derived from the Linux build's instructions, with educated guesses
+> for Win64 calling conventions and MSVC code generation. **They may
+> or may not match a real `factorio.exe`.** If they don't, the script
+> tells you what was expected.
+
+```cmd
+py windows\achievement_unlocker.py --find-help
+py windows\achievement_unlocker.py --allowed-rva 0x1234567 --status
+py windows\achievement_unlocker.py --allowed-rva 0x1234567 --dry-run
+py windows\achievement_unlocker.py --allowed-rva 0x1234567
+py windows\achievement_unlocker.py --restore
+py windows\achievement_unlocker.py --binary "D:\Steam\...\factorio.exe" --allowed-rva ...
 ```
-./achievement_unlocker.py --status   # check current state
-./achievement_unlocker.py --dry-run  # preview without writing
-./achievement_unlocker.py --restore  # restore from .bak
-./achievement_unlocker.py --binary /path/to/factorio   # custom install path
-```
 
-## Where Factorio lives
+### Windows: which patches work without manual analysis?
 
-Each script has a `FACTORIO_BINARY` variable near the top with a comment block listing common install locations. Default is the Steam-on-Linux path:
+| Patch | How it's located on Windows | Likely to work blind? |
+| --- | --- | --- |
+| 1. `allowed → true` | **Requires manual RVA from Ghidra/IDA** (script refuses to patch otherwise). Run `--find-help` for steps. | n/a — manual |
+| 2-4. Map-flag setters | Byte-signature scan in `.text` for `mov BYTE PTR [reg+0x22f\|0x230], 0x01` with wildcard ModR/M. | Decent — depends on whether MSVC's `Map` layout puts the flags at the same offsets. |
+| 5. Refresh banner | Byte-signature scan for `cmp ...,[reg+0x2e0]; jae +short` with wildcard. | Decent — depends on the `AchievementGui` struct having a similar layout. |
 
-```
-~/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio
-```
-
-If yours is elsewhere, either edit the variable or pass `--binary`.
+**Important:** without patch 1, the others alone do **not** unlock
+achievements. The engine still consults `allowed()`, which is what
+`achievement_unlocker.py`'s primary job is to overwrite. If you can't
+or don't want to do the Ghidra step, the existing public Windows tool
+[oorzkws/FactorioAchievementEnabler](https://github.com/oorzkws/FactorioAchievementEnabler)
+patches a similar gate and may be easier to use as-is.
 
 ## Steam updates
 
-Steam will overwrite the patched binary on every Factorio update. Just re-run both scripts after — they detect the unpatched state and re-apply.
+Steam will overwrite the patched binary on every Factorio update.
+Just re-run the script after; it detects the unpatched state and
+re-applies. On Linux the symbol-located patches survive transparently
+across updates. On Windows you'll likely have to re-derive the
+`--allowed-rva` after each update.
 
 ## Compatibility
 
-Tested against Factorio **2.0.76 (build 84451, linux64, steam)** with Space Age. Should work on any version where Wube ships an unstripped Linux binary (every release for years). If Wube renames a function, the script will fail with a clear error pointing at which symbol went missing.
+Linux: tested against Factorio **2.0.76 (build 84451, linux64, steam)**
+with Space Age. Should work on any version where Wube ships an
+unstripped Linux binary (every release for years).
 
-Windows / Proton are **not** supported — different binary format. For Windows there's [oorzkws/FactorioAchievementEnabler](https://github.com/oorzkws/FactorioAchievementEnabler).
+Windows: untested. Patches 2-5 are best-effort byte signatures. If a
+signature isn't found, the script prints what was expected so you can
+adjust.
 
 ## Safety / scope
 
-- Only modifies your local copy of the binary. Doesn't touch saves, settings, or Steam data.
-- Each script makes a `.bak` next to the binary the first time it runs. `--restore` puts the original back.
-- Achievements you earn after patching register normally with Steam. Once Steam has recorded an achievement, it's permanent on your account regardless of future game state.
-- Multiplayer: the patches affect only your local executable. They have no effect on other players or on which servers you can join — Factorio doesn't checksum the binary.
+- Only modifies your local copy of the binary. Doesn't touch saves,
+  settings, or Steam data.
+- Each script makes a `.bak` next to the binary the first time it
+  runs. `--restore` puts the original back.
+- Achievements you earn after patching register normally with Steam.
+  Once Steam has recorded an achievement, it's permanent on your
+  account regardless of future game state.
+- Multiplayer: the patches affect only your local executable. They
+  have no effect on other players or on which servers you can join —
+  Factorio doesn't checksum the binary.
 
 ## License
 
